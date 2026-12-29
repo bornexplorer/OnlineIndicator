@@ -18,7 +18,8 @@ final class PopoverManager {
 
     // MARK: - Core show / dismiss
 
-    func show<Content: View>(content: Content, autoDismissAfter delay: Double) {
+    func show<Content: View>(content: Content, autoDismissAfter delay: Double,
+                             behavior: NSPopover.Behavior = .transient) {
         guard let button = buttonProvider() else { return }
 
         activePopover?.performClose(nil)
@@ -32,7 +33,7 @@ final class PopoverManager {
         controller.view = hostingView
 
         let popover = NSPopover()
-        popover.behavior = .transient
+        popover.behavior = behavior
         popover.animates  = true
         popover.contentSize = size
         popover.contentViewController = controller
@@ -83,13 +84,28 @@ final class PopoverManager {
         show(content: content, autoDismissAfter: 0)
     }
 
-    func showConnectionStatus(_ status: AppState.ConnectionStatus) {
+    func showConnectionStatus(_ status: AppState.ConnectionStatus, via interface: ActiveInterface = .none) {
         let text: String = switch status {
-        case .connected: "Connected"
+        case .connected:
+            switch interface {
+            case .wifi:     "Connected via Wi-Fi"
+            case .ethernet: "Connected via Ethernet"
+            default:        "Connected"
+            }
         case .blocked:   "Connection Blocked"
         case .noNetwork: "No Network"
         }
         showText(text)
+    }
+
+    /// "Opening …" notice shown at the same moment a window opens. Uses an application-defined
+    /// popover so it isn't dismissed when the newly opened window takes focus; it auto-dismisses on a timer.
+    func showOpeningNotice(_ text: String) {
+        let content = Text(text)
+            .font(.system(size: 13))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        show(content: content, autoDismissAfter: 1.5, behavior: .applicationDefined)
     }
 
     func showCopied(_ label: String) {
@@ -112,19 +128,18 @@ final class PopoverManager {
         showText(isOn ? "Wi-Fi On" : "Wi-Fi Off", autoDismissAfter: 1.0)
     }
 
-    /// "Opening Wi-Fi Settings" — brief acknowledgement before the pref pane opens.
-    func showOpeningWiFiSettings() {
-        showText("Opening Wi-Fi Settings")
-    }
-
-    /// "Opening VPN Settings" — brief acknowledgement before the pref pane opens.
-    func showOpeningVPNSettings() {
-        showText("Opening Network Settings")
-    }
-
     /// "No Network" — shown when SSID is lost while Wi-Fi is still powered on.
     func showNoNetwork() {
         showText("No Network")
+    }
+
+    /// "Switched to Ethernet" / "Switched to Wi-Fi" — shown when the active interface changes.
+    func showInterfaceSwitched(to interface: ActiveInterface) {
+        switch interface {
+        case .ethernet: showText("Switched to Ethernet", autoDismissAfter: 2.0)
+        case .wifi:     showText("Switched to Wi-Fi",    autoDismissAfter: 2.0)
+        default:        break
+        }
     }
 
     /// "Switched to 'NetworkName'" — shown when the user joins a different network.

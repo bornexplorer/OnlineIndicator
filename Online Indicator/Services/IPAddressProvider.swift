@@ -10,15 +10,21 @@ struct IPAddressProvider {
 
     /// Reads the current IPv4 and IPv6 addresses from the active primary network interface.
     /// Prefers en0 (Wi-Fi) then en1/en2 (Ethernet). Strips the scope-ID suffix from IPv6.
-    static func current() -> Addresses {
+    /// If `activeInterfaceName` is given (e.g. from NWPath), that interface is tried first.
+    static func current(activeInterfaceName: String? = nil) -> Addresses {
+        if let name = activeInterfaceName {
+            let result = read(from: [name])
+            if result.ipv4 != nil || result.ipv6 != nil { return result }
+        }
+        return read(from: ["en0", "en1", "en2", "en3"])
+    }
+
+    private static func read(from preferred: [String]) -> Addresses {
         var result = Addresses()
 
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0 else { return result }
         defer { freeifaddrs(ifaddr) }
-
-        // Priority order for interface names
-        let preferred = ["en0", "en1", "en2", "en3"]
 
         var ptr = ifaddr
         while let current = ptr {

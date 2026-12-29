@@ -183,7 +183,6 @@ struct IconSet: Identifiable {
 // MARK: - Predefined Sets
 
 private let iconSets: [IconSet] = [
-    IconSet(name: "WiFi",        connectedSymbol: "wifi",                                blockedSymbol: "wifi",                               noNetworkSymbol: "wifi.slash"),
     IconSet(name: "Status",      connectedSymbol: "checkmark.circle.fill",               blockedSymbol: "exclamationmark.circle.fill",         noNetworkSymbol: "xmark.circle.fill"),
     IconSet(name: "Shield",      connectedSymbol: "checkmark.shield.fill",               blockedSymbol: "exclamationmark.shield.fill",         noNetworkSymbol: "xmark.shield.fill"),
     IconSet(name: "Lock",        connectedSymbol: "lock.open.fill",                      blockedSymbol: "lock.fill",                          noNetworkSymbol: "lock.slash"),
@@ -207,7 +206,8 @@ private let iconSets: [IconSet] = [
 struct SymbolBrowserView: View {
 
     @ObservedObject var store: UserIconSetsStore
-    var onSelect: (IconPreferences.Slot, IconPreferences.Slot, IconPreferences.Slot) -> Void
+    /// `keepsLabels` is true for built-in sets (symbols + colors only) and false for saved sets (which restore their own labels).
+    var onSelect: (IconPreferences.Slot, IconPreferences.Slot, IconPreferences.Slot, _ keepsLabels: Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTab = 0
@@ -284,7 +284,7 @@ struct SymbolBrowserView: View {
                 ForEach(Array(iconSets.enumerated()), id: \.element.id) { index, set in
                     IconSetRow(set: set) {
                         let (c, b, n) = set.toSlots()
-                        onSelect(c, b, n)
+                        onSelect(c, b, n, true)
                         dismiss()
                     }
                     if index < iconSets.count - 1 {
@@ -332,7 +332,7 @@ struct SymbolBrowserView: View {
                         ForEach(Array(store.sets.enumerated()), id: \.element.id) { index, set in
                             UserSetRow(set: set) {
                                 let (c, b, n) = set.toSlots()
-                                onSelect(c, b, n)
+                                onSelect(c, b, n, false)
                                 dismiss()
                             } onDelete: {
                                 withAnimation(.easeInOut(duration: 0.2)) {

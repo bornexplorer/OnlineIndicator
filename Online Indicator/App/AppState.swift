@@ -18,6 +18,14 @@ class AppState {
 
     var statusUpdateHandler: ((ConnectionStatus) -> Void)?
 
+    /// Called when the primary interface type changes (old, new).
+    var interfaceSwitchHandler: ((ActiveInterface, ActiveInterface) -> Void)?
+
+    var isEthernetAvailable: Bool { networkMonitor.isEthernetAvailable }
+    var activeInterface: ActiveInterface { networkMonitor.activeInterface }
+    var activeInterfaceName: String? { networkMonitor.activeInterfaceName }
+    var lastActiveInterface: ActiveInterface { networkMonitor.lastActiveInterface }
+
     var checkNowResultHandler: ((ConnectionStatus) -> Void)?
 
     var refreshInterval: TimeInterval {
@@ -32,6 +40,10 @@ class AppState {
         // Listen for network interface changes (WiFi off, Ethernet unplugged)
         networkMonitor.pathChangedHandler = { [weak self] in
             self?.debouncedImmediateCheck()
+        }
+
+        networkMonitor.interfaceChangedHandler = { [weak self] old, new in
+            self?.interfaceSwitchHandler?(old, new)
         }
 
         networkMonitor.startMonitoring()

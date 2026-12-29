@@ -23,7 +23,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
     private var wifiToggleView:       MenuWiFiToggleView?
     private var networkSectionHeader: NSMenuItem?
+    private var networkSeparator:     NSMenuItem?
     private var wifiNameMenuItem:     NSMenuItem?
+    private var connectionHeroItem:   NSMenuItem?
+    private var connectionHeroView:   MenuHeroView?
+    private var wifiToggleItem:       NSMenuItem?
+    private var wifiSettingsItem:     NSMenuItem?
+    private var networkSettingsItem:  NSMenuItem?
     private var ipv4MenuItem:         NSMenuItem?
     private var ipv6MenuItem:         NSMenuItem?
     private var mainMenu:             NSMenu?
@@ -43,6 +49,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     private var pendingWifiNameInMenuEnable = false
     private var wifiPowerDebounce: Timer?
     private var ssidDebounce:      Timer?
+    private var interfaceSwitchDebounce: Timer?
 
     // MARK: - Lifecycle
 
@@ -138,12 +145,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
                 return
             }
             guard status != previous else { return }
-            self.popoverManager.showConnectionStatus(status)
+            self.popoverManager.showConnectionStatus(status, via: AppState.shared.activeInterface)
         }
 
         AppState.shared.checkNowResultHandler = { [weak self] status in
             guard let self else { return }
-            self.popoverManager.showConnectionStatus(status)
+            self.popoverManager.showConnectionStatus(status, via: AppState.shared.activeInterface)
+        }
+
+        AppState.shared.interfaceSwitchHandler = { [weak self] old, new in
+            guard let self else { return }
+            self.updateIcon(for: self.currentStatus)
+
+            // Only announce Wi-Fi <-> Ethernet switches, once the launch tooltip is done.
+            guard self.launchTooltipFinished,
+                  new == .wifi || new == .ethernet,
+                  old == .wifi || old == .ethernet else { return }
+
+            self.interfaceSwitchDebounce?.invalidate()
+            self.interfaceSwitchDebounce = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                let current = AppState.shared.activeInterface
+                guard current == .wifi || current == .ethernet else { return }
+                self.popoverManager.showInterfaceSwitched(to: current)
+            }
         }
 
         AppState.shared.start()
@@ -155,15 +180,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             case KeyboardShortcutManager.wifiToggleKey:
                 self.performWiFiToggle()
             case KeyboardShortcutManager.wifiSettingsKey:
-                self.popoverManager.showOpeningWiFiSettings()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    self?.openWiFiSettings()
-                }
+                self.openWiFiSettingsWithNotice()
             case KeyboardShortcutManager.vpnSettingsKey:
-                self.popoverManager.showOpeningVPNSettings()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    self?.openVPNSettings()
-                }
+                self.openNetworkSettingsWithNotice()
             default:
                 break
             }
@@ -203,7 +222,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             guard let self else { return }
             self.launchTooltipFinished = true
             if self.receivedFirstStatus {
-                self.popoverManager.showConnectionStatus(self.currentStatus)
+                self.popoverManager.showConnectionStatus(self.currentStatus, via: AppState.shared.activeInterface)
             }
         }
     }
@@ -221,19 +240,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     func menuWillOpen(_ menu: NSMenu) {
         updateWiFiToggleView()
 
-        let addresses = IPAddressProvider.current()
+        let addresses = IPAddressProvider.current(activeInterfaceName: AppState.shared.activeInterfaceName)
         lastIPv4 = addresses.ipv4
         lastIPv6 = addresses.ipv6
 
         let hideIPv4     = UserDefaults.standard.bool(forKey: "hideIPv4")
         let hideIPv6     = UserDefaults.standard.bool(forKey: "hideIPv6")
         let showWifiName = UserDefaults.standard.bool(forKey: "showWifiNameInMenu")
+        let onEthernet   = AppState.shared.activeInterface == .ethernet
+            || (AppState.shared.activeInterface != .wifi && AppState.shared.lastActiveInterface == .ethernet)
 
-        networkSectionHeader?.isHidden = false
+        // Menu adapts to the connection type: Wi-Fi rows only apply to Wi-Fi.
+        let hasWifi = wifiInterface != nil
+        wifiToggleItem?.isHidden   = !hasWifi
+        wifiSettingsItem?.isHidden = !hasWifi
+        updateConnectionHero()
 
         let ssid = SSIDManager.shared.currentSSID() ?? lastKnownSSID
 
-        if showWifiName {
+        // Show the Network section only if at least one row is enabled in Settings and has a value.
+        let wifiNameAvailable = showWifiName && !onEthernet && ssid != nil
+        let ipv4Available     = !hideIPv4 && addresses.ipv4 != nil
+        let ipv6Available     = !hideIPv6 && addresses.ipv6 != nil
+        let showNetworkSection = wifiNameAvailable || ipv4Available || ipv6Available
+        networkSectionHeader?.isHidden = !showNetworkSection
+        networkSeparator?.isHidden     = !showNetworkSection
+
+        if showWifiName && !onEthernet && showNetworkSection {
             wifiNameMenuItem?.isHidden = false
             if let ssid {
                 let view = MenuWifiNameView(frame: NSRect(x: 0, y: 0, width: 280, height: 22),
@@ -253,8 +286,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             wifiNameMenuItem?.isHidden = true
         }
 
-        ipv4MenuItem?.isHidden = hideIPv4
-        ipv6MenuItem?.isHidden = hideIPv6
+        ipv4MenuItem?.isHidden = hideIPv4 || !showNetworkSection
+        ipv6MenuItem?.isHidden = hideIPv6 || !showNetworkSection
 
         if !hideIPv4 {
             ipv4MenuItem?.attributedTitle = ipAttributedString(
@@ -277,19 +310,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         menu.delegate = self
         menu.minimumWidth = 280
 
-        let toggleView = MenuWiFiToggleView(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
+        // Hero section: how the Mac is connected right now.
+        let heroView = MenuHeroView(frame: NSRect(x: 0, y: 0, width: 280, height: 62))
+        connectionHeroView = heroView
+        let heroItem = NSMenuItem()
+        heroItem.view = heroView
+        heroItem.isEnabled = false
+        connectionHeroItem = heroItem
+        menu.addItem(heroItem)
+
+        menu.addItem(.separator())
+
+        let toggleView = MenuWiFiToggleView(frame: NSRect(x: 0, y: 0, width: 280, height: 38))
         toggleView.toggleAction = { [weak self] in self?.performWiFiToggleFromMenu() }
         wifiToggleView = toggleView
         let toggleItem = NSMenuItem()
         toggleItem.view = toggleView
+        wifiToggleItem = toggleItem
         menu.addItem(toggleItem)
 
-        let wifiSettingsItem = NSMenuItem(title: "Wi-Fi Settings…",
-                                          action: #selector(openWiFiSettingsFromMenu), keyEquivalent: "")
-        wifiSettingsItem.target = self
-        menu.addItem(wifiSettingsItem)
-
-        menu.addItem(.separator())
+        let networkSep = NSMenuItem.separator()
+        networkSeparator = networkSep
+        menu.addItem(networkSep)
 
         let networkHeader = sectionHeaderItem(title: "Network")
         networkSectionHeader = networkHeader
@@ -317,8 +359,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
         menu.addItem(.separator())
 
+        let wifiSettingsItem = NSMenuItem(title: "Wi-Fi Settings…",
+                                          action: #selector(openWiFiSettingsFromMenu), keyEquivalent: "")
+        wifiSettingsItem.target = self
+        self.wifiSettingsItem = wifiSettingsItem
+        menu.addItem(wifiSettingsItem)
+
+        let networkSettings = NSMenuItem(title: "Network Settings…",
+                                         action: #selector(openNetworkSettingsFromMenu), keyEquivalent: "")
+        networkSettings.target = self
+        networkSettingsItem = networkSettings
+        menu.addItem(networkSettings)
+
+        menu.addItem(.separator())
+
         let settingsItem = NSMenuItem(title: "Settings",
-                                      action: #selector(openSettings), keyEquivalent: "")
+                                      action: #selector(openSettingsFromMenu), keyEquivalent: "")
         settingsItem.target = self
         settingsItem.image = NSImage(systemSymbolName: "gear", accessibilityDescription: nil)
         menu.addItem(settingsItem)
@@ -341,6 +397,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         statusItem.button?.target = self
         statusItem.button?.action = #selector(handleStatusItemClick)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    }
+
+    // MARK: - Connection row
+
+    /// Refreshes the hero header: how the Mac is connected, in plain language.
+    private func updateConnectionHero() {
+        let active = AppState.shared.activeInterface
+        let iconInterface = effectiveIconInterface
+        let tint = IconPreferences.slot(for: currentStatus, interface: iconInterface).color
+
+        let symbol: String
+        let title: String
+        var detail: String
+
+        switch active {
+        case .wifi:
+            symbol = "wifi"
+            title  = "Connected via Wi-Fi"
+            detail = SSIDManager.shared.currentSSID() ?? lastKnownSSID ?? "Wireless network"
+        case .ethernet:
+            symbol = "cable.connector"
+            title  = "Connected via Ethernet"
+            detail = "Wired connection"
+        case .other:
+            symbol = "network"
+            title  = "Connected"
+            detail = "Network connection"
+        case .none:
+            symbol = iconInterface == .ethernet ? "cable.connector.slash" : "wifi.slash"
+            title  = "No connection"
+            detail = "Check your Wi-Fi or cable"
+        }
+        if active != .none && currentStatus == .blocked { detail = "Connected, but no internet" }
+
+        connectionHeroView?.setState(symbol: symbol, tint: tint, title: title, detail: detail)
     }
 
     // MARK: - Section header helper
@@ -398,9 +489,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
     private func updateWiFiToggleView() {
         if let iface = wifiInterface {
-            wifiToggleView?.setState(isOn: iface.powerOn(), isAvailable: true)
+            let isOn = iface.powerOn()
+            // Plain-language status: is Wi-Fi actually carrying traffic?
+            let detail: String
+            if !isOn {
+                detail = "Turned off"
+            } else {
+                switch AppState.shared.activeInterface {
+                case .wifi:     detail = "Your Mac is using Wi-Fi"
+                case .ethernet: detail = "On, but Ethernet is being used"
+                default:        detail = "On and ready to use"
+                }
+            }
+            wifiToggleView?.setState(isOn: isOn, isAvailable: true, detail: detail)
         } else {
-            wifiToggleView?.setState(isOn: false, isAvailable: false)
+            wifiToggleView?.setState(isOn: false, isAvailable: false, detail: "Not available on this Mac")
         }
     }
 
@@ -423,15 +526,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         }
     }
 
-    @objc private func openWiFiSettingsFromMenu() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self else { return }
-            self.popoverManager.showOpeningWiFiSettings()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                self.openWiFiSettings()
-            }
+    // MARK: - Open-window helpers (popover and window appear together)
+
+    /// Shows the notice popover and opens the window in the same moment.
+    /// `fromMenu` adds a tiny delay so the status menu can finish closing first.
+    private func openWithNotice(_ notice: String, fromMenu: Bool = false, open: @escaping () -> Void) {
+        let work = { [weak self] in
+            self?.popoverManager.showOpeningNotice(notice)
+            open()
+        }
+        if fromMenu {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        } else {
+            work()
         }
     }
+
+    private func openWiFiSettingsWithNotice(fromMenu: Bool = false) {
+        openWithNotice("Opening Wi-Fi Settings", fromMenu: fromMenu) { [weak self] in self?.openWiFiSettings() }
+    }
+
+    private func openNetworkSettingsWithNotice(fromMenu: Bool = false) {
+        openWithNotice("Opening Network Settings", fromMenu: fromMenu) { [weak self] in self?.openVPNSettings() }
+    }
+
+    private func openSettingsWithNotice(fromMenu: Bool = false) {
+        openWithNotice("Opening Settings", fromMenu: fromMenu) { [weak self] in self?.openSettings() }
+    }
+
+    @objc private func openWiFiSettingsFromMenu()    { openWiFiSettingsWithNotice(fromMenu: true) }
+    @objc private func openNetworkSettingsFromMenu() { openNetworkSettingsWithNotice(fromMenu: true) }
+    @objc private func openSettingsFromMenu()        { openSettingsWithNotice(fromMenu: true) }
 
     // MARK: - Click Handling
 
@@ -457,19 +582,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         switch action {
         case "none":
             break
+        case "connectionSettings":
+            // Opens the settings that match how the Mac is connected right now.
+            if effectiveIconInterface == .ethernet {
+                openNetworkSettingsWithNotice()
+            } else {
+                openWiFiSettingsWithNotice()
+            }
         case "wifi":
-            popoverManager.showOpeningWiFiSettings()
-            openWiFiSettings()
+            openWiFiSettingsWithNotice()
         case "vpnSettings":
-            popoverManager.showOpeningVPNSettings()
-            openVPNSettings()
+            openNetworkSettingsWithNotice()
         case "checkNow":
             popoverManager.showChecking()
             AppState.shared.checkNow()
         case "wifiToggle":
             performWiFiToggle()
         case "settings":
-            openSettings()
+            openSettingsWithNotice()
         default:
             showDropdownMenu()
         }
@@ -608,10 +738,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
     // MARK: - Icon
 
+    /// Which interface's icon slots apply: the active one, else the last active one.
+    private var effectiveIconInterface: IconPreferences.Interface {
+        switch AppState.shared.activeInterface {
+        case .ethernet: return .ethernet
+        case .wifi:     return .wifi
+        case .other, .none:
+            return AppState.shared.lastActiveInterface == .ethernet ? .ethernet : .wifi
+        }
+    }
+
     private func updateIcon(for status: AppState.ConnectionStatus) {
         guard let button = statusItem.button else { return }
 
-        let pref = IconPreferences.slot(for: status)
+        let iconInterface = effectiveIconInterface
+        let pref = IconPreferences.slot(for: status, interface: iconInterface)
 
         let symbolName: String
         let color: NSColor
@@ -620,11 +761,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             symbolName = pref.symbolName
             color = pref.color
         } else {
-            switch status {
-            case .connected: symbolName = "wifi";       color = .systemGreen
-            case .blocked:   symbolName = "wifi";       color = .systemYellow
-            case .noNetwork: symbolName = "wifi.slash"; color = .systemRed
-            }
+            let fallback = IconPreferences.defaultSlot(for: status, interface: iconInterface)
+            symbolName = fallback.symbolName
+            color = fallback.color
         }
 
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
@@ -641,7 +780,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         var rawLabel  = String(pref.menuLabel.prefix(15)).trimmingCharacters(in: .whitespaces)
         var showLabel = pref.menuLabelEnabled && !rawLabel.isEmpty
 
-        if useSSIDLabel && (status == .connected || status == .blocked) {
+        if useSSIDLabel && iconInterface == .wifi && (status == .connected || status == .blocked) {
             let ssid = SSIDManager.shared.currentSSID() ?? lastKnownSSID ?? ""
             if !ssid.isEmpty {
                 rawLabel  = String(ssid.prefix(15))
@@ -653,7 +792,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         let iconSize  = tinted.size
 
         if showLabel {
-            let font = NSFont.menuBarFont(ofSize: 12)
+            let font = NSFont.systemFont(ofSize: 12, weight: IconPreferences.labelWeight.fontWeight)
             let attachment = NSTextAttachment()
             attachment.image = tinted
             attachment.bounds = NSRect(
@@ -661,7 +800,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
                 width: iconSize.width, height: iconSize.height
             )
             let textAttrs: [NSAttributedString.Key: Any] = [
-                .font: font, .foregroundColor: NSColor.labelColor, .baselineOffset: 0
+                .font: font,
+                .foregroundColor: IconPreferences.labelUsesIconColor ? color : NSColor.labelColor,
+                .baselineOffset: 0
             ]
             let full = NSMutableAttributedString()
             full.append(NSAttributedString(attachment: attachment))
@@ -695,7 +836,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             return
         }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 670),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
         )
         window.center()
@@ -826,14 +967,16 @@ private class MenuWiFiToggleView: NSView {
 
     private var isOn        = false
     private var isAvailable = true
+    private var detail      = ""
 
     private let pillW: CGFloat = 38
     private let pillH: CGFloat = 22
     private let rpad:  CGFloat = 17
 
-    func setState(isOn: Bool, isAvailable: Bool) {
+    func setState(isOn: Bool, isAvailable: Bool, detail: String) {
         self.isOn        = isOn
         self.isAvailable = isAvailable
+        self.detail      = detail
         needsDisplay = true
     }
 
@@ -876,8 +1019,24 @@ private class MenuWiFiToggleView: NSView {
         ]
         let titleStr  = NSAttributedString(string: "Wi-Fi", attributes: titleAttrs)
         let titleSize = titleStr.size()
-        let titleY    = (bounds.height - titleSize.height) / 2
-        titleStr.draw(at: NSPoint(x: lpad + iconSize + 6, y: titleY))
+
+        // Two lines: title above, plain-language status below.
+        let detailStyle = NSMutableParagraphStyle()
+        detailStyle.lineBreakMode = .byTruncatingTail
+        let detailStr = NSAttributedString(string: detail, attributes: [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: isAvailable ? NSColor.secondaryLabelColor : NSColor.disabledControlTextColor,
+            .paragraphStyle: detailStyle
+        ])
+        let detailSize = detailStr.size()
+        let blockH     = titleSize.height + detailSize.height
+        let blockY     = (bounds.height - blockH) / 2
+        let textX      = lpad + iconSize + 6
+        // Keep the subtitle clear of the toggle pill.
+        let detailMaxW = max(0, pillRect.minX - 8 - textX)
+        detailStr.draw(with: NSRect(x: textX, y: blockY, width: detailMaxW, height: detailSize.height),
+                       options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        titleStr.draw(at: NSPoint(x: textX, y: blockY + detailSize.height))
 
         let pr = pillRect
         let pillColor: NSColor
@@ -919,6 +1078,66 @@ private class MenuWiFiToggleView: NSView {
 }
 
 // MARK: - Menu App Info Row
+
+private class MenuHeroView: NSView {
+
+    private var symbol = "wifi"
+    private var tint   = NSColor.systemGreen
+    private var title  = ""
+    private var detail = ""
+
+    func setState(symbol: String, tint: NSColor, title: String, detail: String) {
+        self.symbol = symbol
+        self.tint   = tint
+        self.title  = title
+        self.detail = detail
+        needsDisplay = true
+    }
+
+    override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        let pad:  CGFloat = 14
+        let tile: CGFloat = 40
+        let tileRect = NSRect(x: pad, y: (bounds.height - tile) / 2, width: tile, height: tile)
+
+        tint.withAlphaComponent(0.16).setFill()
+        NSBezierPath(roundedRect: tileRect, xRadius: 11, yRadius: 11).fill()
+
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .medium)) {
+            let tinted = image.copy() as! NSImage
+            tinted.lockFocus()
+            tint.set()
+            NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
+            tinted.unlockFocus()
+            tinted.draw(in: NSRect(x: tileRect.midX - tinted.size.width / 2,
+                                   y: tileRect.midY - tinted.size.height / 2,
+                                   width: tinted.size.width, height: tinted.size.height))
+        }
+
+        let titleStr = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
+            .foregroundColor: NSColor.labelColor
+        ])
+        let detailStr = NSAttributedString(string: detail, attributes: [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        let blockH = titleStr.size().height + detailStr.size().height + 1
+        let blockY = (bounds.height - blockH) / 2
+        let textX  = tileRect.maxX + 12
+        detailStr.draw(at: NSPoint(x: textX, y: blockY))
+        titleStr.draw(at: NSPoint(x: textX, y: blockY + detailStr.size().height + 1))
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+// MARK: - App Info Row
 
 private class MenuAppInfoView: NSView {
 

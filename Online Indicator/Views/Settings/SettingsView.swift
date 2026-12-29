@@ -35,6 +35,7 @@ struct SettingsView: View {
     @State private var showLocationAlert       = false
     @State private var showLocationDeniedAlert = false
     @State private var showOverrideAlert       = false
+    @State private var showFirstEnableLabelAlert = false
 
     enum UpdateStatus: Equatable {
         case idle
@@ -49,6 +50,10 @@ struct SettingsView: View {
     @State private var connectedSlot  = IconPreferences.slot(for: .connected)
     @State private var blockedSlot    = IconPreferences.slot(for: .blocked)
     @State private var noNetworkSlot  = IconPreferences.slot(for: .noNetwork)
+    @State private var selectedInterface: IconPreferences.Interface = .wifi
+    @State private var labelWeight: IconPreferences.LabelWeight = IconPreferences.labelWeight
+    @State private var labelUsesIconColor: Bool = IconPreferences.labelUsesIconColor
+    @State private var isEthernetAvailable = AppState.shared.isEthernetAvailable
     @State private var showSymbolBrowser = false
     @StateObject private var userSetsStore      = UserIconSetsStore()
     @State private var showSaveSetPanel         = false
@@ -62,6 +67,7 @@ struct SettingsView: View {
 
     private let leftClickOptions: [(label: String, tag: String)] = [
         ("None",                         "none"),
+        ("Open Settings (Auto)",          "connectionSettings"),
         ("Open Wi-Fi Settings",          "wifi"),
         ("Open Network Settings",        "vpnSettings"),
         ("Check Connection Now",         "checkNow"),
@@ -85,9 +91,9 @@ struct SettingsView: View {
     }
 
     private var isModifiedFromDefault: Bool {
-        let dc = IconPreferences.defaultSlot(for: .connected)
-        let db = IconPreferences.defaultSlot(for: .blocked)
-        let dn = IconPreferences.defaultSlot(for: .noNetwork)
+        let dc = IconPreferences.defaultSlot(for: .connected, interface: selectedInterface)
+        let db = IconPreferences.defaultSlot(for: .blocked, interface: selectedInterface)
+        let dn = IconPreferences.defaultSlot(for: .noNetwork, interface: selectedInterface)
         return connectedSlot.symbolName  != dc.symbolName || colorDiffers(connectedSlot.color,  dc.color) ||
                connectedSlot.menuLabel   != dc.menuLabel  || connectedSlot.menuLabelEnabled != dc.menuLabelEnabled ||
                blockedSlot.symbolName    != db.symbolName || colorDiffers(blockedSlot.color,    db.color) ||
@@ -154,23 +160,37 @@ struct SettingsView: View {
         .sheet(isPresented: $showSymbolBrowser) {
             SymbolBrowserView(
                 store: userSetsStore,
-                onSelect: { connected, blocked, noNetwork in
+                onSelect: { newConnected, newBlocked, newNoNetwork, keepsLabels in
+                    // Built-in sets only change symbols and colors; keep the labels already set.
+                    func merged(_ new: IconPreferences.Slot, _ current: IconPreferences.Slot) -> IconPreferences.Slot {
+                        guard keepsLabels else { return new }
+                        var slot = new
+                        slot.menuLabel = current.menuLabel
+                        slot.menuLabelEnabled = current.menuLabelEnabled
+                        return slot
+                    }
+                    let connected = merged(newConnected, connectedSlot)
+                    let blocked   = merged(newBlocked,   blockedSlot)
+                    let noNetwork = merged(newNoNetwork, noNetworkSlot)
                     connectedSlot = connected; blockedSlot = blocked; noNetworkSlot = noNetwork
-                    IconPreferences.save(connected,  for: .connected)
-                    IconPreferences.save(blocked,    for: .blocked)
-                    IconPreferences.save(noNetwork,  for: .noNetwork)
+                    IconPreferences.save(connected, for: .connected, interface: selectedInterface)
+                    IconPreferences.save(blocked, for: .blocked, interface: selectedInterface)
+                    IconPreferences.save(noNetwork, for: .noNetwork, interface: selectedInterface)
                     suppressSaveButton = true; showSetSavedConfirmation = false
                     showSaveSetPanel = false; saveSetName = ""
                 }
             )
         }
         .onAppear {
+            refreshEthernetAvailability()
+            labelWeight           = IconPreferences.labelWeight
+            labelUsesIconColor    = IconPreferences.labelUsesIconColor
             isLaunchEnabled       = LoginItemManager.shared.isEnabled()
             intervalText          = formatInterval(interval)
             pingURL               = UserDefaults.standard.string(forKey: "pingURL") ?? ""
-            connectedSlot         = IconPreferences.slot(for: .connected)
-            blockedSlot           = IconPreferences.slot(for: .blocked)
-            noNetworkSlot         = IconPreferences.slot(for: .noNetwork)
+            connectedSlot         = IconPreferences.slot(for: .connected, interface: selectedInterface)
+            blockedSlot           = IconPreferences.slot(for: .blocked, interface: selectedInterface)
+            noNetworkSlot         = IconPreferences.slot(for: .noNetwork, interface: selectedInterface)
             leftRightClickEnabled = UserDefaults.standard.bool(forKey: "leftRightClickEnabled")
             leftClickAction       = UserDefaults.standard.string(forKey: "leftClickAction")  ?? "wifi"
             rightClickAction      = UserDefaults.standard.string(forKey: "rightClickAction") ?? "menu"
@@ -186,10 +206,11 @@ struct SettingsView: View {
             vpnSettingsShortcut   = KeyboardShortcutManager.shared.shortcut(for: KeyboardShortcutManager.vpnSettingsKey)
         }
         .onReceive(NotificationCenter.default.publisher(for: .settingsWindowDidBecomeKey)) { _ in
+            refreshEthernetAvailability()
             isLaunchEnabled       = LoginItemManager.shared.isEnabled()
-            connectedSlot         = IconPreferences.slot(for: .connected)
-            blockedSlot           = IconPreferences.slot(for: .blocked)
-            noNetworkSlot         = IconPreferences.slot(for: .noNetwork)
+            connectedSlot         = IconPreferences.slot(for: .connected, interface: selectedInterface)
+            blockedSlot           = IconPreferences.slot(for: .blocked, interface: selectedInterface)
+            noNetworkSlot         = IconPreferences.slot(for: .noNetwork, interface: selectedInterface)
             leftRightClickEnabled = UserDefaults.standard.bool(forKey: "leftRightClickEnabled")
             leftClickAction       = UserDefaults.standard.string(forKey: "leftClickAction")  ?? "wifi"
             rightClickAction      = UserDefaults.standard.string(forKey: "rightClickAction") ?? "menu"
@@ -248,6 +269,12 @@ struct SettingsView: View {
             }
         } message: {
             Text("Location Services are currently disabled for \(AppInfo.appName) or for this Mac. macOS requires this to identify which Wi-Fi network you're connected to — your location is never stored or shared.\n\nEnable it in System Settings → Privacy & Security → Location Services.")
+        }
+        .alert("Use Wi-Fi Name as Label?", isPresented: $showFirstEnableLabelAlert) {
+            Button("Turn On") { commitWifiNameAsLabel(true) }
+            Button("Keep My Labels", role: .cancel) { }
+        } message: {
+            Text("Your Wi-Fi network name can replace the custom menu bar labels for the Connected and Blocked states. Your custom labels are kept and restored if you turn this off in Appearance.")
         }
         .alert("Override Menu Bar Labels?", isPresented: $showOverrideAlert) {
             Button("Enable") { commitWifiNameAsLabel(true) }
@@ -585,11 +612,44 @@ struct SettingsView: View {
 
     // MARK: - Appearance Tab
 
+    private var showWifiNameInShown: Bool { showWifiNameInMenu && selectedInterface == .wifi }
+
     private var appearanceTab: some View {
         ScrollView {
             VStack(spacing: 24) {
                 SettingsSection(title: "Appearance") {
                     VStack(spacing: 0) {
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 2) {
+                                InterfaceSegment(title: "Wi-Fi", systemImage: "wifi",
+                                                 isSelected: selectedInterface == .wifi,
+                                                 isEnabled: true) { selectedInterface = .wifi }
+                                InterfaceSegment(title: "Ethernet", systemImage: "cable.connector",
+                                                 isSelected: selectedInterface == .ethernet,
+                                                 isEnabled: isEthernetAvailable) { selectedInterface = .ethernet }
+                            }
+                            .padding(2)
+                            .background(Color(.quaternarySystemFill))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+
+                            if !isEthernetAvailable {
+                                Text("No Ethernet connection detected")
+                                    .font(.system(size: 11)).foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .onChange(of: selectedInterface) { _, _ in
+                            connectedSlot = IconPreferences.slot(for: .connected, interface: selectedInterface)
+                            blockedSlot   = IconPreferences.slot(for: .blocked,   interface: selectedInterface)
+                            noNetworkSlot = IconPreferences.slot(for: .noNetwork, interface: selectedInterface)
+                            showSaveSetPanel = false; saveSetName = ""
+                            suppressSaveButton = false; showSetSavedConfirmation = false
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: .ethernetAvailabilityChanged)) { _ in
+                            refreshEthernetAvailability()
+                        }
+                        Divider().padding(.leading, 14)
 
                         SettingsRow(icon: "character.cursor.ibeam", iconColor: .blue,
                                     title: "Use Wi-Fi Name as Label",
@@ -599,47 +659,47 @@ struct SettingsView: View {
                                 set: { handleUseSSIDAsMenuBarLabelToggle($0) }
                             )).labelsHidden()
                         }
-                        .opacity(showWifiNameInMenu ? 1 : 0)
-                        .frame(height: showWifiNameInMenu ? nil : 0)
+                        .opacity(showWifiNameInShown ? 1 : 0)
+                        .frame(height: showWifiNameInShown ? nil : 0)
                         .clipped()
-                        .animation(.easeInOut(duration: 0.2), value: showWifiNameInMenu)
+                        .animation(.easeInOut(duration: 0.2), value: showWifiNameInShown)
 
                         Divider().padding(.leading, 14)
-                            .opacity(showWifiNameInMenu ? 1 : 0)
-                            .frame(height: showWifiNameInMenu ? nil : 0)
+                            .opacity(showWifiNameInShown ? 1 : 0)
+                            .frame(height: showWifiNameInShown ? nil : 0)
                             .clipped()
-                            .animation(.easeInOut(duration: 0.2), value: showWifiNameInMenu)
+                            .animation(.easeInOut(duration: 0.2), value: showWifiNameInShown)
 
                         IconSlotRow(label: "Connected",
                                     statusDescription: "Internet access is available and this Mac is online",
-                                    defaultSlot: IconPreferences.defaultSlot(for: .connected),
+                                    defaultSlot: IconPreferences.defaultSlot(for: .connected, interface: selectedInterface),
                                     slot: $connectedSlot,
-                                    labelDisabled: useSSIDAsMenuBarLabel,
-                                    onChange: { onSlotChanged(); IconPreferences.save(connectedSlot, for: .connected) },
+                                    labelDisabled: useSSIDAsMenuBarLabel && selectedInterface == .wifi,
+                                    onChange: { onSlotChanged(); IconPreferences.save(connectedSlot, for: .connected, interface: selectedInterface) },
                                     onReset: {
-                                        connectedSlot = IconPreferences.defaultSlot(for: .connected)
-                                        onSlotChanged(); IconPreferences.save(connectedSlot, for: .connected)
+                                        connectedSlot = IconPreferences.defaultSlot(for: .connected, interface: selectedInterface)
+                                        onSlotChanged(); IconPreferences.save(connectedSlot, for: .connected, interface: selectedInterface)
                                     })
                         Divider().padding(.leading, 14)
                         IconSlotRow(label: "Blocked",
                                     statusDescription: "Connected, but no internet (e.g. captive network)",
-                                    defaultSlot: IconPreferences.defaultSlot(for: .blocked),
+                                    defaultSlot: IconPreferences.defaultSlot(for: .blocked, interface: selectedInterface),
                                     slot: $blockedSlot,
-                                    labelDisabled: useSSIDAsMenuBarLabel,
-                                    onChange: { onSlotChanged(); IconPreferences.save(blockedSlot, for: .blocked) },
+                                    labelDisabled: useSSIDAsMenuBarLabel && selectedInterface == .wifi,
+                                    onChange: { onSlotChanged(); IconPreferences.save(blockedSlot, for: .blocked, interface: selectedInterface) },
                                     onReset: {
-                                        blockedSlot = IconPreferences.defaultSlot(for: .blocked)
-                                        onSlotChanged(); IconPreferences.save(blockedSlot, for: .blocked)
+                                        blockedSlot = IconPreferences.defaultSlot(for: .blocked, interface: selectedInterface)
+                                        onSlotChanged(); IconPreferences.save(blockedSlot, for: .blocked, interface: selectedInterface)
                                     })
                         Divider().padding(.leading, 14)
                         IconSlotRow(label: "No Network",
                                     statusDescription: "No Wi-Fi or Ethernet connection detected",
-                                    defaultSlot: IconPreferences.defaultSlot(for: .noNetwork),
+                                    defaultSlot: IconPreferences.defaultSlot(for: .noNetwork, interface: selectedInterface),
                                     slot: $noNetworkSlot,
-                                    onChange: { onSlotChanged(); IconPreferences.save(noNetworkSlot, for: .noNetwork) },
+                                    onChange: { onSlotChanged(); IconPreferences.save(noNetworkSlot, for: .noNetwork, interface: selectedInterface) },
                                     onReset: {
-                                        noNetworkSlot = IconPreferences.defaultSlot(for: .noNetwork)
-                                        onSlotChanged(); IconPreferences.save(noNetworkSlot, for: .noNetwork)
+                                        noNetworkSlot = IconPreferences.defaultSlot(for: .noNetwork, interface: selectedInterface)
+                                        onSlotChanged(); IconPreferences.save(noNetworkSlot, for: .noNetwork, interface: selectedInterface)
                                     })
                         Divider().padding(.leading, 14)
 
@@ -677,10 +737,10 @@ struct SettingsView: View {
 
                                 Button {
                                     withAnimation {
-                                        IconPreferences.resetAll()
-                                        connectedSlot = IconPreferences.slot(for: .connected)
-                                        blockedSlot   = IconPreferences.slot(for: .blocked)
-                                        noNetworkSlot = IconPreferences.slot(for: .noNetwork)
+                                        IconPreferences.resetAll(interface: selectedInterface)
+                                        connectedSlot = IconPreferences.slot(for: .connected, interface: selectedInterface)
+                                        blockedSlot   = IconPreferences.slot(for: .blocked, interface: selectedInterface)
+                                        noNetworkSlot = IconPreferences.slot(for: .noNetwork, interface: selectedInterface)
                                         showSaveSetPanel = false; saveSetName = ""
                                         suppressSaveButton = false; showSetSavedConfirmation = false
                                     }
@@ -713,6 +773,37 @@ struct SettingsView: View {
                                 .padding(.horizontal, 14).padding(.vertical, 10)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                             }
+                        }
+                    }
+                }
+
+                SettingsSection(title: "Menu Bar Label") {
+                    VStack(spacing: 0) {
+                        SettingsRow(icon: "bold", iconColor: .indigo,
+                                    title: "Text Weight",
+                                    subtitle: "How thick the label text appears in the menu bar") {
+                            Picker("", selection: Binding(
+                                get: { labelWeight },
+                                set: { labelWeight = $0; IconPreferences.labelWeight = $0 }
+                            )) {
+                                ForEach(IconPreferences.LabelWeight.allCases, id: \.self) { weight in
+                                    Text(weight.title).tag(weight)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 160)
+                        }
+
+                        Divider().padding(.leading, 14)
+
+                        SettingsRow(icon: "paintpalette.fill", iconColor: .pink,
+                                    title: "Match Icon Color",
+                                    subtitle: "Color the label like the icon for each state") {
+                            Toggle("", isOn: Binding(
+                                get: { labelUsesIconColor },
+                                set: { labelUsesIconColor = $0; IconPreferences.labelUsesIconColor = $0 }
+                            )).labelsHidden()
                         }
                     }
                 }
@@ -875,6 +966,12 @@ struct SettingsView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withAnimation { pingURLSaved = false } }
     }
 
+    /// Re-reads Ethernet availability; falls back to Wi-Fi if Ethernet disappears while selected.
+    private func refreshEthernetAvailability() {
+        isEthernetAvailable = AppState.shared.isEthernetAvailable
+        if !isEthernetAvailable && selectedInterface == .ethernet { selectedInterface = .wifi }
+    }
+
     private func saveCurrentSet() {
         let t = saveSetName.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty else { return }
@@ -936,6 +1033,30 @@ struct SettingsView: View {
         if !enabled && useSSIDAsMenuBarLabel {
             commitWifiNameAsLabel(false)
         }
+        if enabled { offerWifiNameAsLabelOnFirstEnable() }
+    }
+
+    /// First time the Wi-Fi name is enabled in the menu: also turn on "Use Wi-Fi Name as Label".
+    /// Warns first if custom Connected/Blocked labels would be replaced. Runs only once.
+    private func offerWifiNameAsLabelOnFirstEnable() {
+        let flagKey = "wifiNameLabelPromptShown"
+        guard !UserDefaults.standard.bool(forKey: flagKey), !useSSIDAsMenuBarLabel else { return }
+        UserDefaults.standard.set(true, forKey: flagKey)
+
+        let hasCustomLabels = [AppState.ConnectionStatus.connected, .blocked].contains { status in
+            let slot = IconPreferences.slot(for: status, interface: .wifi)
+            let label = slot.menuLabel.trimmingCharacters(in: .whitespaces)
+            // Only labels the user actually changed count as custom (the defaults are on for everyone).
+            return slot.menuLabelEnabled && !label.isEmpty
+                && label != IconPreferences.defaultSlot(for: status, interface: .wifi).menuLabel
+        }
+
+        if hasCustomLabels {
+            // Slight delay so the alert doesn't present over a closing location alert.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showFirstEnableLabelAlert = true }
+        } else {
+            commitWifiNameAsLabel(true)
+        }
     }
 
     private func commitWifiNameAsLabel(_ enabled: Bool) {
@@ -966,6 +1087,31 @@ struct SettingsView: View {
     private func openPageURL() {
         guard let url = cachedPageURL else { return }
         NSWorkspace.shared.open(url)
+    }
+}
+
+// MARK: - Interface Segment
+
+private struct InterfaceSegment: View {
+    let title: String
+    let systemImage: String
+    let isSelected: Bool
+    let isEnabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(isSelected ? Color(.controlBackgroundColor) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.4)
     }
 }
 
